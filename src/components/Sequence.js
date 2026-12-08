@@ -226,8 +226,8 @@ export default function Sequence({ children }) {
       },
       onTick: (p) => {
         seq.p = p;
-        // Lenis already smooths the scroll, so the picture follows it tightly; touch scrolling gets a little easing.
-        engine.rate = seq.lenis ? 60 : 18;
+        // the picture trails the scroll a little, so the walk glides to a stop instead of halting with the wheel
+        engine.rate = seq.lenis ? 7 : 9;
         const introActive = intro < 1;
         if (introActive) intro = easeOut(clamp01((performance.now() - introStart) / 2400));
         if (Math.abs(p - lastP) > 0.00002 || introActive || seq.extra !== lastExtra) {

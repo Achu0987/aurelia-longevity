@@ -8,7 +8,8 @@ import { frameAt } from "@/lib/frameTiming";
 // - The push-in zoom is a CSS transform on the canvas element, which the GPU compositor does for free.
 // - Decoding goes through a small queue, nearest frames first, in the direction of travel; the decoded window is fixed around the playhead
 //   (it does not change when the scroll direction flips), so nothing is evicted and re-decoded when the visitor stops.
-// - A frame that is not ready yet is waited for. The picture is never swapped for a neighbour, so nothing flickers back and forth.
+// - A frame that is not ready yet is waited for. Only during a fast scroll may a sharp neighbour stand in for it, so nothing flickers at rest.
+// - Decoding favours the frames ahead of the playhead, and during a fast scroll every other one first, so the film keeps up on modest laptops.
 // - It is driven by the same ticker as the smooth scroll (call step() once per tick).
 
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -30,7 +31,7 @@ export class FrameEngine {
 
     this.blobs = new Array(count).fill(null);
     this.bitmaps = new Map(); // decoded at exactly the canvas size
-    this.coarse = new Map(); // half-size copies of every 10th frame, kept so a big jump still shows the right scene at once
+    this.coarse = new Map(); // half-size copies of every 3rd frame, kept so a big jump still shows the right scene at once
     this.fetching = new Set();
     this.inflight = new Set();
     this.coarseBusy = new Set();
@@ -55,6 +56,9 @@ export class FrameEngine {
     this.lowPower = false;
     this.ahead = 16;
     this.behind = 10; // scrolling back up is as ready as scrolling down
+    this.speed = 0;
+    this.decoders = Math.min(4, Math.max(3, (navigator.hardwareConcurrency || 4) >> 1)); // frames decoded in parallel
+    this.coarseEvery = 3; // previews are kept for every few frames only
     this.drawnPos = -1; // the fractional position last painted (two frames cross-faded)
 
     // Load order: opening frames, a coarse pass every 6th frame, then everything else in sequence.
@@ -106,7 +110,7 @@ export class FrameEngine {
   }
 
   // ---- decoding: crop to the canvas aspect and resize to the canvas size in one step, off the main thread
-  decodeFor(blob, factor) {
+  decodeFor(blob, factor, quality = "high") {
     const cw = Math.round(this.canvas.width * factor);
     const ch = Math.round(this.canvas.height * factor);
     const s = Math.max(cw / this.srcW, ch / this.srcH);
@@ -114,16 +118,16 @@ export class FrameEngine {
     const sh = Math.min(this.srcH, Math.round(ch / s));
     const sx = Math.round((this.srcW - sw) * this.focusX);
     const sy = Math.round((this.srcH - sh) / 2);
-    return createImageBitmap(blob, sx, sy, sw, sh, { resizeWidth: cw, resizeHeight: ch, resizeQuality: "high" });
+    return createImageBitmap(blob, sx, sy, sw, sh, { resizeWidth: cw, resizeHeight: ch, resizeQuality: quality });
   }
 
-  plan(cur) {
+  plan(cur, stride = 1) {
     const d = this.dir >= 0 ? 1 : -1;
+    // the frames we are heading into come first: decoding ones already passed only delays what is about to be shown
     const want = [cur];
-    for (let k = 1; k <= Math.max(this.ahead, this.behind); k++) {
-      if (k <= this.ahead) want.push(cur + d * k);
-      if (k <= this.behind) want.push(cur - d * k);
-    }
+    // moving fast, every other frame ahead comes first, which doubles how far ahead the decoder gets; the gaps fill in after
+    for (let s = stride; s >= 1; s--) for (let k = s; k <= this.ahead; k += stride) if (s === stride || k % stride) want.push(cur + d * k);
+    for (let k = 1; k <= this.behind; k++) want.push(cur - d * k);
     this.pending = want.filter((i) => i >= 0 && i < this.count && !this.bitmaps.has(i) && !this.inflight.has(i));
     this.pump();
     // The kept window is fixed around the playhead and a little wider than what is planned, whichever way we are travelling.
@@ -138,7 +142,7 @@ export class FrameEngine {
   }
 
   pump() {
-    while (this.inflight.size < 3 && this.pending.length) {
+    while (this.inflight.size < this.decoders && this.pending.length) {
       const i = this.pending.shift();
       if (!this.blobs[i] || this.bitmaps.has(i) || this.inflight.has(i)) continue;
       const gen = this.gen;
@@ -163,7 +167,7 @@ export class FrameEngine {
     const gen = this.gen;
     this.coarseBusy.add(key);
     try {
-      const bmp = await this.decodeFor(this.blobs[i], Math.min(0.5, 560 / this.canvas.width));
+      const bmp = await this.decodeFor(this.blobs[i], Math.min(0.5, 560 / this.canvas.width), "medium");
       if (this.dead || gen !== this.gen) bmp.close();
       else this.coarse.set(i, bmp);
     } catch (e) {
@@ -252,27 +256,35 @@ export class FrameEngine {
       }
     }
 
-    // the picture stops exactly where the scroll stops: no settling move afterwards
+    // the picture eases toward the scroll position, so it keeps gliding briefly after the scroll stops
     const goal = this.target;
     const diff = goal - this.display;
+    const was = this.display;
     if (Math.abs(diff) > 0.003) {
       this.dir = diff > 0 ? 1 : -1;
       this.display += this.reduced ? diff : diff * (1 - Math.exp(-dt * this.rate));
     } else if (diff !== 0) {
       this.display = goal;
     }
+    // frames per second the film is moving at; above a brisk scroll the eye cannot tell a skipped frame, but it does see a blur or a freeze
+    this.speed += (Math.abs(this.display - was) / dt - this.speed) * 0.25;
+    const fast = this.speed > 14;
 
     const pos = clamp(this.display, 0, this.count - 1);
     const lo = Math.floor(pos);
     const hi = Math.min(this.count - 1, lo + 1);
     const frac = pos - lo;
     const cur = frac < 0.5 ? lo : hi;
-    if (cur !== this.drawn || this.dirty || this.pending.length || this.inflight.size === 0) this.plan(cur);
-    // a light preview of every frame, nearest the playhead first, so any frame can be shown the moment it is reached
-    if (this.coarse.size < this.count) {
-      for (let k = 0; k < this.count && this.coarseBusy.size < 2; k++) {
-        const a = cur + k;
-        const b = cur - k;
+    if (cur !== this.drawn || this.dirty || this.pending.length || this.inflight.size === 0) this.plan(cur, fast ? 2 : 1);
+    // a light preview of every few frames, nearest the playhead first, so any part of the film can be shown the moment it is reached;
+    // the sharp frames get the decoder first, previews fill in while it is idle
+    const ce = this.coarseEvery;
+    const lanes = this.inflight.size < this.decoders ? 2 : 1;
+    if (this.coarse.size * ce < this.count) {
+      const c0 = Math.round(cur / ce) * ce;
+      for (let k = 0; k * ce < this.count && this.coarseBusy.size < lanes; k++) {
+        const a = c0 + k * ce;
+        const b = c0 - k * ce;
         if (a < this.count) this.decodeCoarse(a);
         if (k && b >= 0) this.decodeCoarse(b);
       }
@@ -284,8 +296,9 @@ export class FrameEngine {
       const blend = want === lo && hi !== lo ? mix * mix * (3 - 2 * mix) : 0; // blend only mid-step, so a resting picture is one clean frame
       const W = this.canvas.width;
       const H = this.canvas.height;
-      const exact = this.bitmaps.get(want);
-      const preview = this.coarse.get(want);
+      // while moving fast, a sharp neighbouring frame stands in for one that is not decoded yet
+      const exact = this.bitmaps.get(want) || (fast ? this.bitmaps.get(want - this.dir) || this.bitmaps.get(want + this.dir) : null);
+      const preview = this.coarse.get(want) || this.coarse.get(Math.min(this.count - 1, Math.round(want / this.coarseEvery) * this.coarseEvery));
       if (exact) {
         // the sharp frame, 1:1, cross-faded into the next one by the fractional position
         this.ctx.globalAlpha = 1;
